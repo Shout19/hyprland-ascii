@@ -1,0 +1,438 @@
+#!/usr/bin/env python3
+"""hyprland-ascii: the Hyprland logo as spinning 3D ASCII art in the terminal.
+
+Same technique as claude-ascii (inspired by donut.c by Andy Sloane): one ray is
+cast into the scene per terminal character. The logo is the outline of a drop
+with a slot at the top (a 2D distance field extruded along z), measured from
+/usr/share/hypr/wall0.png. The brightness from normal and light picks the
+character, the position on the logo picks the color.
+
+Keys: q / Esc quit, Space pause, + / - speed, c / C next / previous color theme,
+1 to 9 pick a theme, r toggle character ramp
+"""
+import argparse
+import colorsys
+import math
+import os
+import select
+import shutil
+import signal
+import sys
+import time
+
+# Characters from dark to bright. "safe" avoids pairs like == != ~- that fonts
+# with ligatures (e.g. Maple Mono) would merge into a single glyph.
+RAMPS = {
+    "safe": ".,:;icoxO$#@",
+    "classic": ".,-~:;=!*#$@",   # as in donut.c
+}
+
+# Color gradients from shadow through base color to highlight. A dict with "from"
+# and "to" is a gradient across the logo (like the original), shaded from dark
+# to bright.
+THEMES = {
+    "hyprland": {"from": (0, 166, 244), "to": (0, 218, 205)},
+    "border": {"from": (51, 204, 255), "to": (0, 255, 153)},   # default window border
+    "ember": [(45, 0, 0), (150, 20, 0), (235, 80, 0), (255, 170, 20), (255, 245, 190)],
+    "ocean": [(4, 18, 50), (0, 70, 140), (0, 150, 210), (90, 215, 255), (225, 250, 255)],
+    "matrix": [(0, 30, 5), (0, 90, 25), (0, 170, 55), (80, 240, 110), (215, 255, 220)],
+    "synthwave": [(35, 5, 60), (110, 20, 150), (220, 50, 170), (255, 120, 190), (255, 228, 245)],
+    "gold": [(45, 28, 0), (120, 80, 10), (200, 150, 40), (245, 205, 90), (255, 246, 205)],
+    "ice": [(20, 25, 40), (70, 90, 120), (150, 175, 205), (210, 230, 250), (255, 255, 255)],
+    "rainbow": None,      # hue around the logo, shifts over time
+    "off": None,          # characters only
+}
+THEME_NAMES = list(THEMES)
+LUM_STEPS = 40
+HUE_STEPS = 36
+LUM_MAX = 1.2
+HALF_THICK = 0.08             # half the thickness of the logo
+BEVEL = 0.05                  # width of the rounded edge
+EXTENT = 1.08                 # field spans -EXTENT to +EXTENT
+GRID = 200                    # resolution of the 2D distance field
+CAM = 4.2                     # camera distance
+ASPECT = 2.05                 # characters are about twice as tall as wide
+TILT_X = math.radians(-20)    # tilt towards the viewer
+TILT_Z = math.radians(-10)    # sideways tilt
+GRAD_DIR = (0.45, 0.89)       # gradient direction (bottom left to top right)
+
+# Drop in units of the lower circle radius (66 px in the wallpaper)
+DROP_TIP = 1.742              # tip above the circle center
+DROP_STROKE = 0.212           # stroke width
+DROP_CUT = 1.515              # cut off flat at the top
+DROP_SLOT = 0.106             # half the slot width
+DROP_SHIFT = (DROP_CUT - 1.0) / 2   # center the logo
+DROP_SCALE = 0.98 / (1.0 + DROP_SHIFT)
+
+
+def drop_outline(x, y):
+    """Circle with a tip at the top (sdUnevenCapsule by Inigo Quilez, r2 = 0)."""
+    x = abs(x)
+    b = 1.0 / DROP_TIP
+    a = math.sqrt(1.0 - b * b)
+    k = -b * x + a * y
+    if k < 0.0:
+        return math.hypot(x, y) - 1.0
+    if k > a * DROP_TIP:
+        return math.hypot(x, y - DROP_TIP)
+    return a * x + b * y - 1.0
+
+
+def sdf2(x, y):
+    x /= DROP_SCALE
+    y = y / DROP_SCALE + DROP_SHIFT
+    d = drop_outline(x, y)
+    d = abs(d + DROP_STROKE / 2) - DROP_STROKE / 2     # outline only
+    d = max(d, y - DROP_CUT)                            # cut off the tip
+    d = max(d, -max(abs(x) - DROP_SLOT, -y))            # slot at the top
+    return d * DROP_SCALE
+
+
+def build_field():
+    """Precompute the distance field and edge normals on a grid."""
+    cell = 2 * EXTENT / (GRID - 1)
+    sdf = [0.0] * (GRID * GRID)
+    for j in range(GRID):
+        y = -EXTENT + j * cell
+        row = j * GRID
+        for i in range(GRID):
+            sdf[row + i] = sdf2(-EXTENT + i * cell, y)
+    nx = [0.0] * (GRID * GRID)
+    ny = [0.0] * (GRID * GRID)
+    for j in range(1, GRID - 1):
+        row = j * GRID
+        for i in range(1, GRID - 1):
+            k = row + i
+            gx = sdf[k + 1] - sdf[k - 1]
+            gy = sdf[k + GRID] - sdf[k - GRID]
+            n = math.hypot(gx, gy) or 1.0
+            nx[k] = gx / n
+            ny[k] = gy / n
+    return sdf, nx, ny, cell
+
+
+def rot_x(a):
+    c, s = math.cos(a), math.sin(a)
+    return ((1, 0, 0), (0, c, -s), (0, s, c))
+
+
+def rot_y(a):
+    c, s = math.cos(a), math.sin(a)
+    return ((c, 0, s), (0, 1, 0), (-s, 0, c))
+
+
+def rot_z(a):
+    c, s = math.cos(a), math.sin(a)
+    return ((c, -s, 0), (s, c, 0), (0, 0, 1))
+
+
+def mul(a, b):
+    return tuple(tuple(sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)) for i in range(3))
+
+
+def sgr(rgb):
+    return "\x1b[38;2;%d;%d;%dm" % rgb
+
+
+def gradient(stops, x):
+    x = min(max(x, 0.0), 1.0) * (len(stops) - 1)
+    i = min(int(x), len(stops) - 2)
+    f = x - i
+    a, b = stops[i], stops[i + 1]
+    return tuple(int(a[c] + (b[c] - a[c]) * f) for c in range(3))
+
+
+def build_palette(name):
+    """Precomputed escape sequences: None, a list by brightness, or a table by hue."""
+    if name == "off":
+        return None
+    if name == "rainbow":
+        table = []
+        for h in range(HUE_STEPS):
+            row = []
+            for i in range(LUM_STEPS):
+                lum = i / (LUM_STEPS - 1)
+                sat = 0.85 - 0.6 * max(0.0, lum - 0.75) / 0.25
+                r, g, b = colorsys.hsv_to_rgb(h / HUE_STEPS, sat, 0.18 + 0.82 * min(lum / 0.8, 1.0))
+                row.append(sgr((int(r * 255), int(g * 255), int(b * 255))))
+            table.append(row)
+        return ("hue", table)
+    stops = THEMES[name]
+    if isinstance(stops, dict):
+        table = []
+        for p in range(HUE_STEPS):
+            base = gradient([stops["from"], stops["to"]], p / (HUE_STEPS - 1))
+            shade = [tuple(int(c * f) for c in base) for f in (0.12, 0.45)]
+            light = [tuple(int(c + (255 - c) * f) for c in base) for f in (0.45, 0.9)]
+            ramp = shade + [base] + light
+            table.append([sgr(gradient(ramp, i / (LUM_STEPS - 1))) for i in range(LUM_STEPS)])
+        return ("pos", table)
+    return ("lum", [sgr(gradient(stops, i / (LUM_STEPS - 1))) for i in range(LUM_STEPS)])
+
+
+def render(width, height, spin, roll, wobble, field, palette, ramp, hue_shift=0.0):
+    sdf, fnx, fny, cell = field
+    inv = 1.0 / cell
+    last = GRID - 1
+
+    # world = tilt * spin around the (tilted) vertical axis * slow roll
+    tilt = mul(rot_x(TILT_X + wobble), rot_z(TILT_Z))
+    m = mul(tilt, mul(rot_y(spin), rot_z(roll)))
+    # object space = M^T * world
+    c0 = (m[0][0], m[0][1], m[0][2])
+    c1 = (m[1][0], m[1][1], m[1][2])
+    c2 = (m[2][0], m[2][1], m[2][2])
+    ox, oy, oz = CAM * c2[0], CAM * c2[1], CAM * c2[2]
+
+    lw = (-0.45, 0.6, 0.95)
+    ln = math.sqrt(sum(v * v for v in lw))
+    lw = tuple(v / ln for v in lw)
+    lx = lw[0] * c0[0] + lw[1] * c1[0] + lw[2] * c2[0]
+    ly = lw[0] * c0[1] + lw[1] * c1[1] + lw[2] * c2[1]
+    lz = lw[0] * c0[2] + lw[1] * c1[2] + lw[2] * c2[2]
+
+    scale = min(width / 2, height * ASPECT / 2) / 1.42
+    reach = 1.42 * 1.42
+    ramp_n = len(ramp)
+    mode, table = palette if palette else (None, None)
+    lum_scale = (LUM_STEPS - 1) / LUM_MAX
+    r_max = EXTENT * EXTENT
+    lines = []
+    for row in range(height):
+        v = (height / 2 - row - 0.5) * ASPECT / scale
+        out = []
+        cur = None
+        for col in range(width):
+            u = (col + 0.5 - width / 2) / scale
+            if u * u + v * v > reach:
+                if cur is not None:
+                    out.append("\x1b[0m")
+                    cur = None
+                out.append(" ")
+                continue
+            # ray direction in object space
+            dx = u * c0[0] + v * c1[0] - CAM * c2[0]
+            dy = u * c0[1] + v * c1[1] - CAM * c2[1]
+            dz = u * c0[2] + v * c1[2] - CAM * c2[2]
+            dn = 1.0 / math.sqrt(dx * dx + dy * dy + dz * dz)
+            dx *= dn
+            dy *= dn
+            dz *= dn
+
+            # intersect the slab |z| <= HALF_THICK
+            if abs(dz) > 1e-9:
+                t1 = (HALF_THICK - oz) / dz
+                t2 = (-HALF_THICK - oz) / dz
+                if t1 < t2:
+                    tn, tf, face = t1, t2, 1.0
+                else:
+                    tn, tf, face = t2, t1, -1.0
+            elif abs(oz) < HALF_THICK:
+                tn, tf, face = -1e9, 1e9, 0.0
+            else:
+                tn = None
+            hit = None
+            if tn is not None:
+                # intersect the bounding cylinder
+                a = dx * dx + dy * dy
+                b = 2 * (ox * dx + oy * dy)
+                c = ox * ox + oy * oy - r_max
+                if a > 1e-12:
+                    disc = b * b - 4 * a * c
+                    if disc > 0:
+                        sq = math.sqrt(disc)
+                        tc1 = (-b - sq) / (2 * a)
+                        tc2 = (-b + sq) / (2 * a)
+                        on_face = tn >= tc1
+                        tn = max(tn, tc1)
+                        tf = min(tf, tc2)
+                    else:
+                        tf = tn - 1
+                        on_face = True
+                else:
+                    on_face = True
+                if tn < tf:
+                    x = ox + dx * tn
+                    y = oy + dy * tn
+                    i = int((x + EXTENT) * inv + 0.5)
+                    j = int((y + EXTENT) * inv + 0.5)
+                    k = (0 if j < 0 else last if j > last else j) * GRID + (0 if i < 0 else last if i > last else i)
+                    s = sdf[k]
+                    if s < 0 and on_face:
+                        # front or back face, rounded near the edge
+                        if s > -BEVEL:
+                            w = 1.0 + s / BEVEL
+                            w = w * w
+                            nx, ny, nz = fnx[k] * w, fny[k] * w, face * (1.0 - 0.75 * w)
+                            nl = 1.0 / math.sqrt(nx * nx + ny * ny + nz * nz)
+                            hit = (nx * nl, ny * nl, nz * nl)
+                        else:
+                            hit = (0.0, 0.0, face)
+                    else:
+                        # side wall: march through the grid until the edge
+                        dt = cell * 0.8 / math.sqrt(a) if a > 1e-12 else tf - tn + 1
+                        t = tn + dt
+                        while t <= tf:
+                            x = ox + dx * t
+                            y = oy + dy * t
+                            i = int((x + EXTENT) * inv + 0.5)
+                            j = int((y + EXTENT) * inv + 0.5)
+                            k = (0 if j < 0 else last if j > last else j) * GRID + (0 if i < 0 else last if i > last else i)
+                            if sdf[k] < 0:
+                                lo, hi = t - dt, t
+                                for _ in range(4):
+                                    mid = (lo + hi) * 0.5
+                                    xm = ox + dx * mid
+                                    ym = oy + dy * mid
+                                    im = int((xm + EXTENT) * inv + 0.5)
+                                    jm = int((ym + EXTENT) * inv + 0.5)
+                                    km = (0 if jm < 0 else last if jm > last else jm) * GRID + (0 if im < 0 else last if im > last else im)
+                                    if sdf[km] < 0:
+                                        hi = mid
+                                        k = km
+                                    else:
+                                        lo = mid
+                                x, y = ox + dx * hi, oy + dy * hi
+                                hit = (fnx[k], fny[k], 0.0)
+                                break
+                            t += dt
+
+            if hit is None:
+                if cur is not None:
+                    out.append("\x1b[0m")
+                    cur = None
+                out.append(" ")
+                continue
+
+            nx, ny, nz = hit
+            diff = nx * lx + ny * ly + nz * lz
+            if diff < 0:
+                diff = 0.0
+            hx, hy, hz = lx - dx, ly - dy, lz - dz
+            hl = 1.0 / (math.sqrt(hx * hx + hy * hy + hz * hz) or 1.0)
+            spec = (nx * hx + ny * hy + nz * hz) * hl
+            spec = spec ** 28 if spec > 0 else 0.0
+            lum = 0.14 + 0.78 * diff + 0.55 * spec
+            ch = ramp[min(ramp_n - 1, max(0, int(lum * ramp_n)))]
+            if mode:
+                li = int(lum * lum_scale)
+                li = LUM_STEPS - 1 if li >= LUM_STEPS else li
+                if mode == "lum":
+                    esc = table[li]
+                elif mode == "pos":
+                    p = 0.5 + 0.5 * (x * GRAD_DIR[0] + y * GRAD_DIR[1])
+                    p = 0.0 if p < 0.0 else 0.999 if p > 0.999 else p
+                    esc = table[int(p * HUE_STEPS)][li]
+                else:
+                    hue = math.atan2(y, x) / (2 * math.pi) + hue_shift
+                    esc = table[int((hue % 1.0) * HUE_STEPS) % HUE_STEPS][li]
+                if esc is not cur:
+                    out.append(esc)
+                    cur = esc
+            out.append(ch)
+        if cur is not None:
+            out.append("\x1b[0m")
+        lines.append("".join(out))
+    return lines
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Spinning Hyprland logo as 3D ASCII art.")
+    ap.add_argument("-s", "--speed", type=float, default=1.0, help="spin speed (default 1.0)")
+    ap.add_argument("-t", "--theme", choices=THEME_NAMES, default="hyprland", help="color theme (default hyprland)")
+    ap.add_argument("--no-color", action="store_true", help="characters only (same as --theme off)")
+    ap.add_argument("-r", "--ramp", choices=list(RAMPS), default="safe",
+                    help="character ramp: safe (no ligatures, default) or classic (donut.c)")
+    ap.add_argument("--fps", type=float, default=30.0, help="frame rate (default 30)")
+    ap.add_argument("--once", type=float, metavar="ANGLE", help="print a single frame at ANGLE degrees and exit")
+    args = ap.parse_args()
+
+    theme = "off" if args.no_color or os.environ.get("NO_COLOR") is not None else args.theme
+    ramp_name = args.ramp
+    palette = build_palette(theme)
+    field = build_field()
+
+    if args.once is not None:
+        size = shutil.get_terminal_size((80, 40))
+        for line in render(size.columns, size.lines - 1, math.radians(args.once), 0.0, 0.0,
+                           field, palette, RAMPS[ramp_name]):
+            print(line.rstrip(" "))
+        return
+
+    if not sys.stdout.isatty():
+        sys.exit("hyprland-ascii needs a terminal (or use --once).")
+
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd) if sys.stdin.isatty() else None
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    out = sys.stdout
+    out.write("\x1b[?1049h\x1b[?25l\x1b[2J")
+    out.flush()
+    try:
+        if old:
+            tty.setcbreak(fd)
+        speed = args.speed
+        paused = False
+        spin = 0.0
+        clock = 0.0
+        last_size = None
+        frame_time = 1.0 / args.fps
+        prev = time.perf_counter()
+        while True:
+            now = time.perf_counter()
+            dt = now - prev
+            prev = now
+            if not paused:
+                clock += dt
+                spin += dt * 1.05 * speed
+
+            if old:
+                while select.select([sys.stdin], [], [], 0)[0]:
+                    key = os.read(fd, 32).decode(errors="ignore")
+                    for kc in key:
+                        if kc in ("q", "Q", "\x1b"):
+                            return
+                        if kc == " ":
+                            paused = not paused
+                        elif kc in ("+", "="):
+                            speed = min(speed * 1.25, 8.0)
+                        elif kc in ("-", "_"):
+                            speed = max(speed / 1.25, 0.1)
+                        elif kc in ("c", "f", "C", "F") or kc in "123456789":
+                            idx = THEME_NAMES.index(theme)
+                            if kc in "123456789":
+                                idx = min(int(kc), len(THEME_NAMES)) - 1
+                            else:
+                                idx += -1 if kc in ("C", "F") else 1
+                            theme = THEME_NAMES[idx % len(THEME_NAMES)]
+                            palette = build_palette(theme)
+                        elif kc in ("r", "R"):
+                            ramp_name = "classic" if ramp_name == "safe" else "safe"
+
+            size = shutil.get_terminal_size((80, 40))
+            if size != last_size:
+                out.write("\x1b[2J")
+                last_size = size
+            lines = render(size.columns, size.lines, spin, clock * 0.35 * speed,
+                           math.sin(clock * 0.8) * math.radians(6), field, palette,
+                           RAMPS[ramp_name], clock * 0.12)
+            out.write("\x1b[H" + "\n".join(lines))
+            out.flush()
+
+            spent = time.perf_counter() - now
+            if spent < frame_time:
+                time.sleep(frame_time - spent)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if old:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        out.write("\x1b[0m\x1b[?25h\x1b[?1049l")
+        out.flush()
+
+
+if __name__ == "__main__":
+    main()
